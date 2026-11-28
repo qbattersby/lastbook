@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import threading
+from threading import Thread as _WriterThread
 import time
 from pathlib import Path
 
@@ -46,6 +47,12 @@ ROUND_WAIT = _seconds('LASTBOOK_AI_ROUND_S', 300)
 PROMPT_STALL = _seconds('LASTBOOK_AI_PROMPT_STALL_S', 180)
 TOKEN_STALL = _seconds('LASTBOOK_AI_TOKEN_STALL_S', 60)
 CANCEL_GRACE = _seconds('LASTBOOK_AI_CANCEL_GRACE_S', 3)
+# A running model that says nothing for this long is stuck, and is shut down. The program says nothing while it reads
+# the question, so the first wait grows with the question on processor-only computers.
+FIRST_WAIT = _seconds('LASTBOOK_AI_FIRST_WAIT_S', 600)
+SLOWEST_READ = 5          # tokens a second
+NEXT_WAIT = _seconds('LASTBOOK_AI_NEXT_WAIT_S', 300)
+CANCEL_WAIT = _seconds('LASTBOOK_AI_CANCEL_WAIT_S', 60)
 
 
 class GenerationError(RuntimeError):
@@ -150,7 +157,7 @@ class Local:
                     'load_s': (self.ready_info or {}).get('load_s'), 'places': [_folder_name(p) for p in places()[:6]]}
 
     def enabled(self):
-        return self.saved.get('enabled', True)
+        return getattr(self, 'saved', {}).get('enabled', True)
 
     def available(self):
         """True when a question can be answered: running, or ready to start."""
@@ -452,9 +459,11 @@ class Local:
             print(f'local AI: retiring runner ({why})', flush=True)
             try:
                 proc.kill()
-                proc.wait(timeout=1)
+                proc.wait(timeout=10)      # its memory is given back before another starts
             except (OSError, subprocess.TimeoutExpired):
                 pass
+
+    _drop = _retire
 
     def generate(self, segments, max_tokens, cancelled, on_text, on_event=None, deadline=None):
         """One bounded turn. Queued cancellation never interrupts someone else's answer.
@@ -527,35 +536,56 @@ class Local:
                     break
             req = {'op': 'gen', 'id': rid, 'segments': segments, 'max_tokens': max_tokens, 'temp': 0.2, 'top_k': 64, 'top_p': 0.95,
                    'min_p': 0.05, 'seed': 1234 + rid, 'stop': ['<|tool_response>']}
-            try:
-                proc.stdin.write((json.dumps(req, ensure_ascii=False) + '\n').encode('utf-8'))
-            except (OSError, ValueError):
-                failure('runner_exit', 'The local AI stopped unexpectedly. Ask again to restart it.')
-            last_progress, phase = time.monotonic(), 'prompt'
+            line = (json.dumps(req, ensure_ascii=False) + '\n').encode('utf-8')
+
+            def send():
+                try:
+                    proc.stdin.write(line)
+                except (OSError, ValueError):
+                    events.put({'ev': 'exit'})
+            # On its own thread: a question larger than the pipe holds would otherwise block a stuck runner forever.
+            writer = _WriterThread(target=send, daemon=True, name='local-ai-write')
+            writer.start()
+            writer.join(0.05)
+            phase = 'prompt'
             report(phase, queue_ms=queue_ms)
-            cancel_at, cancel_reason = None, None
+            prompt_limit = min(PROMPT_STALL, FIRST_WAIT) + size_of(segments) / SLOWEST_READ
+            next_limit = min(TOKEN_STALL, NEXT_WAIT)
+            cancel_limit = min(CANCEL_GRACE, CANCEL_WAIT)
+            limit, quiet, since_stop = prompt_limit, 0.0, 0.0
+            seen = time.monotonic()
+            cancel_at, cancel_reason, sent_cancel = None, None, False
             while True:
                 now = time.monotonic()
+                step, seen = min(max(0.0, now - seen), 1.0), now      # a computer that slept did not use up the wait
+                quiet += step
+                if cancel_at is not None:
+                    since_stop += step
                 if cancel_at is None:
                     if cancelled():
                         cancel_reason = 'cancel'
                     elif now >= deadline:
                         cancel_reason = 'deadline'
-                    elif now - last_progress >= (TOKEN_STALL if phase == 'generation' else PROMPT_STALL):
+                    elif quiet >= limit:
                         cancel_reason = 'stall'
                     if cancel_reason:
                         cancel_at = now
                         report('cancelling', reason=cancel_reason, queue_ms=queue_ms, total_ms=int((now - started) * 1000))
+                if cancel_at is not None:
+                    if not sent_cancel and not writer.is_alive():     # never into the middle of the question
+                        sent_cancel = True
                         try:
                             proc.stdin.write((json.dumps({'op': 'cancel', 'id': rid}) + '\n').encode())
                         except (OSError, ValueError):
                             pass
-                elif now - cancel_at >= CANCEL_GRACE:
-                    self._retire(proc, cancel_reason)
-                    terminal = True
-                    if cancel_reason == 'cancel':
-                        return stopped()
-                    failure(cancel_reason, 'The local AI reached the time limit. Open the source pages below, or try a shorter question.')
+                    if since_stop >= cancel_limit:                    # more of the answer never extends a Stop deadline
+                        self._retire(proc, cancel_reason)
+                        terminal = True
+                        if cancel_reason == 'cancel':
+                            return stopped()
+                        if cancel_reason == 'stall':
+                            failure('stall', 'The local AI stopped responding, so Lastbook shut it down. Open the source pages below, or ask again to restart it.')
+                        failure(cancel_reason, 'The local AI reached the time limit. Open the source pages below, or try a shorter question.')
                 try:
                     ev = events.get(timeout=0.1)
                 except queue.Empty:
@@ -569,31 +599,36 @@ class Local:
                 if ev.get('id') != rid:
                     continue
                 if kind in ('phase', 'tok'):
-                    last_progress = time.monotonic()
+                    quiet = 0.0
+                    limit = next_limit if (kind == 'tok' or phase == 'generation') else prompt_limit
                 if kind == 'phase':
                     phase = ev.get('phase', phase)
+                    if phase == 'generation':
+                        limit = next_limit
                     allowed = ('n_prompt', 'n_reused', 'n_processed', 'prompt_ms', 'gen_ms')
                     report(phase, queue_ms=queue_ms, **{k: ev[k] for k in allowed if k in ev})
                 elif kind == 'tok':
                     if phase != 'generation':  # works with an older runner too
                         phase = 'generation'
                         report(phase, queue_ms=queue_ms)
-                    if cancel_at is None:
+                    if cancel_at is None and not cancelled():
                         on_text(ev['t'])
                 elif kind in ('done', 'error'):
                     terminal = True
                     self.last_used = time.time()
                     if cancel_reason and cancel_reason != 'cancel':
+                        if cancel_reason == 'stall':
+                            failure('stall', 'The local AI stopped responding, so Lastbook shut it down. Open the source pages below, or ask again to restart it.')
                         failure(cancel_reason, 'The local AI reached the time limit. Open the source pages below, or try a shorter question.')
                     if kind == 'error' and cancel_reason != 'cancel':
                         failure(ev.get('code') or 'native_error', _plain_error(ev))
                     if cancel_reason == 'cancel' or ev.get('reason') == 'cancel':
                         return stopped(native=ev)
-                    if ev.get('reason') == 'length':
-                        metrics = {k: ev[k] for k in ('prompt_ms', 'gen_ms', 'first_token_ms', 'n_prompt', 'n_reused', 'n_gen') if k in ev}
-                        failure('output_limit', 'The local AI reached its answer length limit. This answer is incomplete. Open the source pages below, or ask a narrower question.', reason='length', **metrics)
                     ev.update(queue_ms=queue_ms, total_ms=int((time.monotonic() - started) * 1000))
                     allowed = ('reason', 'queue_ms', 'total_ms', 'prompt_ms', 'gen_ms', 'first_token_ms', 'n_prompt', 'n_reused', 'n_gen')
+                    if ev.get('reason') == 'length':
+                        report('incomplete', code='output_limit', **{k: ev[k] for k in allowed if k in ev})
+                        return ev
                     report('complete', **{k: ev[k] for k in allowed if k in ev})
                     return ev
         finally:

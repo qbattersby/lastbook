@@ -690,6 +690,7 @@ SYSTEM_TEXT_ONLY = SYSTEM.replace(', view_page when a diagram or table matters',
     'retrieved text does not establish the answer and ask the reader to open '
     'the linked original page. Never guess a quantity by joining nearby cells.')
 ROUND_TOKENS = 1800
+PING_S = 5      # while the local AI says nothing, a write this often finds out that the person pressed Stop or left
 try:
     CHAT_WAIT = max(1, min(86400, float(os.environ.get('LASTBOOK_AI_CHAT_S', 300))))
 except (TypeError, ValueError):
@@ -712,7 +713,8 @@ def _model_messages(messages):
 
 
 def _http_round(msgs, tools, cancelled, wrote, set_state):
-    """One model turn from the model server at BASE. (content, {index: call}), 'stopped', or a sentence saying what failed."""
+    """One model turn from the model server at BASE. (content, {index: call}), 'stopped', or a sentence saying what failed.
+    A turn that did not finish carries a third value saying why: 'length' (token limit) or 'interrupted'."""
     # Some model templates allow a system message only at the start. Keep later app notes where they occur,
     # marked as ours, without changing the shared history or the local AI's prompt.
     wire = []
@@ -728,7 +730,7 @@ def _http_round(msgs, tools, cancelled, wrote, set_state):
         resp = model_open(req, timeout=180)
     except Exception as e:
         return f'The local model is not responding ({type(e).__name__}).'
-    calls, content, finished = {}, '', False
+    calls, content, reason, ended = {}, '', None, False
     interrupted = _RoundFailure('incomplete_stream', 'The model response was interrupted. Any answer text is incomplete. Open the source pages or try again.')
     try:
         for raw in resp:
@@ -739,12 +741,13 @@ def _http_round(msgs, tools, cancelled, wrote, set_state):
                 continue
             data = line[5:].strip()
             if data == '[DONE]':
-                finished = True
+                ended = True
                 break
             try:
                 ch = json.loads(data)['choices'][0]
             except (ValueError, KeyError, IndexError):
                 continue
+            reason = ch.get('finish_reason') or reason
             dl = ch.get('delta') or {}
             if dl.get('reasoning_content'):
                 set_state('thinking')
@@ -757,25 +760,24 @@ def _http_round(msgs, tools, cancelled, wrote, set_state):
                 f = tc.get('function') or {}
                 c['name'] += f.get('name') or ''
                 c['args'] += f.get('arguments') or ''
-            reason = ch.get('finish_reason')
-            if reason == 'length':
-                return _RoundFailure('output_limit', 'The model reached its output limit. Any answer text is incomplete. Open the source pages or try a shorter question.')
-            if reason in ('stop', 'tool_calls', 'function_call'):
-                finished = True
-            elif reason:
-                return _RoundFailure('incomplete_stream', 'The model did not finish its answer. Open the source pages or try again.')
     except http.client.IncompleteRead:
-        return interrupted
-    except (socket.timeout, urllib.error.URLError, ConnectionError) as e:
-        if content or calls:
+        return (content, calls, 'interrupted') if content else interrupted
+    except (socket.timeout, urllib.error.URLError, ConnectionError, http.client.HTTPException) as e:
+        if content:
+            return content, calls, 'interrupted'
+        if calls:
             return interrupted
         return f'The local model stopped responding ({type(e).__name__}).'
     finally:
         resp.close()
     if cancelled():
         return 'stopped'
-    if not finished:
-        return interrupted
+    if reason == 'length':
+        return content, calls, 'length'
+    if not ended and reason not in ('stop', 'tool_calls', 'function_call'):
+        return (content, calls, 'interrupted') if content else interrupted
+    if reason and reason not in ('stop', 'tool_calls', 'function_call'):
+        return (content, calls, 'interrupted') if content else interrupted
     return content, calls
 
 
@@ -804,7 +806,8 @@ def _local_round(msgs, tools, cancelled, wrote, set_state, on_runtime=None, dead
         return 'stopped'
     content, found = llm_local.parse_calls(text[0])
     calls = {i: {'id': f'call_{i}', 'name': name, 'args': json.dumps(args)} for i, (name, args) in enumerate(found)} if tools else {}
-    return content.strip(), calls, evidence
+    incomplete = 'length' if done.get('reason') == 'length' else None
+    return content.strip(), calls, evidence, incomplete
 
 
 def _fit_prompt(msgs, tools, llm_local, on_evidence=None):
@@ -921,13 +924,21 @@ def chat(messages, about, emit, cancelled):
         emit({'type': 'found', 'count': len(hits) + len(wiki)})
     if sess.sources:
         emit({'type': 'sources', 'sources': list(sess.sources.values())})
-    answer, first_tok, tool_log, state = '', None, [], [None]
+    answer, incomplete, first_tok, tool_log, state = '', None, None, [], [None]
 
     def set_state(s):
         if s != state[0]:
             state[0] = s
             emit({'type': 'state', 'state': s})
     local = local_on()
+    if local:
+        pinged, asked = [time.monotonic()], cancelled
+
+        def cancelled():   # a Stop is only noticed when something is written to the page
+            if time.monotonic() - pinged[0] >= PING_S:
+                pinged[0] = time.monotonic()
+                emit({'type': 'ping'})
+            return asked()
     tools = [t for t in TOOLS if t['function']['name'] != 'view_page'] if local or CHOSEN else TOOLS   # the local model reads text only
     if local or CHOSEN:
         msgs[0] = {'role': 'system', 'content': SYSTEM_TEXT_ONLY}
@@ -1000,11 +1011,17 @@ def chat(messages, about, emit, cancelled):
         if isinstance(got, str):
             emit({'type': 'error', 'error': 'model_unavailable', 'text': got})
             return
-        content, calls, *fitted_evidence = got
-        exposed = fitted_evidence[0] if fitted_evidence else _message_evidence(msgs)
+        if local:
+            content, calls, *extra_local = got
+            exposed = extra_local[0] if extra_local else _message_evidence(msgs)
+            cut = extra_local[1] if len(extra_local) > 1 else None
+        else:
+            content, calls, *extra_http = got
+            exposed = _message_evidence(msgs)
+            cut = extra_http[0] if extra_http else None
         rf = first['at']
         if not calls:
-            answer = content
+            answer, incomplete = content, cut
             if content and first_tok is None:
                 first_tok = rf
             if answer.strip() or last:
@@ -1056,11 +1073,12 @@ def chat(messages, about, emit, cancelled):
         emit({'type': 'reset'})
         emit({'type': 'delta', 'text': answer})
         emit({'type': 'error', 'error': 'invalid_citations', 'reason': 'invalid_citations',
+              **({'incomplete': incomplete} if incomplete else {}),
               'text': 'This answer is unverified. Evidence for these citation keys was unavailable: ' + ', '.join(invalid) + '.',
               'answer': answer, 'sources': list(sess.sources.values()), 'verified_sources': linked,
               'verified_notice': source_notice, 'consulted': consulted, 'invalid': invalid})
         return
-    emit({'type': 'done', 'answer': answer, 'sources': linked,
+    emit({'type': 'done', **({'incomplete': incomplete} if incomplete else {}), 'answer': answer, 'sources': linked,
           'consulted': consulted, 'invalid': [], 'tools': tool_log,
           'latency': {'first_token_s': round(first_tok, 2) if first_tok else None, 'total_s': round(time.time() - t0, 2),
                       **({'rounds': runtime_rounds} if local else {})}})

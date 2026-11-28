@@ -74,10 +74,11 @@ const c = { id: 'test', title: 'Question', messages: [{ role: 'user', content: '
   assert.ok(decodeURIComponent(req.url.split('q=')[1].split('&')[0]).length <= 200);
 }
 {
-  // Interrupted or errored partial answer keeps already-received sources linked (aligns with #520) while excluding incomplete draft from history_().
+  // Interrupted or errored partial answer keeps already-received sources linked (aligns with #515/#520) while excluding incomplete draft from history_().
   const { chat } = harness({ events: [{ type: 'sources', sources: [reference, reference2] }, { type: 'delta', text: 'Partial [S1]' }] });
   await chat.send('Question'); const m = chat.current().messages[1];
-  assert.match(m.error, /interrupted/); assert.equal(m.cited.length, 2); assert.equal(m.cited[0].key, 'S1'); assert.equal(m.running, false);
+  assert.equal(m.incomplete, 'interrupted'); assert.equal(m.cited.length, 2); assert.equal(m.cited[0].key, 'S1'); assert.equal(m.running, false);
+  assert.match(chat.botHtml(m, 1), /This answer is incomplete/);
   assert.deepEqual(JSON.parse(JSON.stringify(chat.history_(chat.current()))), [{ role: 'user', content: 'Question' }]);
 }
 {

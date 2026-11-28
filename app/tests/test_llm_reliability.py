@@ -253,11 +253,10 @@ class GenerationLifecycle(unittest.TestCase):
                             'prompt_ms': 20, 'gen_ms': 5, 'n_gen': 10})
         self.proc.respond = respond
         runtime = []
-        with self.assertRaises(llm_local.GenerationError) as error:
-            self.generate(on_event=runtime.append)
-        self.assertEqual(error.exception.code, 'output_limit')
-        self.assertIn('incomplete', str(error.exception))
-        self.assertEqual(runtime[-1]['phase'], 'error')
+        done = self.generate(on_event=runtime.append)
+        self.assertEqual(done['reason'], 'length')
+        self.assertEqual(runtime[-1]['phase'], 'incomplete')
+        self.assertEqual(runtime[-1]['code'], 'output_limit')
         self.assertEqual(runtime[-1]['reason'], 'length')
         self.assertEqual(runtime[-1]['n_gen'], 10)
         self.assertNotIn('complete', [event['phase'] for event in runtime])
@@ -355,27 +354,27 @@ class AssistantDeadline(unittest.TestCase):
         self.assertEqual(events[-1]['sources'][0]['doc_id'], 'guide')
         self.assertIn('Open the source pages', events[-1]['text'])
 
-    def test_output_limit_emits_error_with_sources_instead_of_completed_chat(self):
+    def test_output_limit_emits_incomplete_done_with_verified_sources_only(self):
         events = []
         source = {'kind': 'html', 'doc_id': 'guide', 'page': 1, 'title': 'Guide'}
         local = mock.Mock()
         local.available.return_value = True
         local.ensure_running.return_value = None
         def context(about, sess):
-            sess.add(source)
-            return 'Reference page'
+            key = sess.add(source)
+            sess.pending_evidence.add(key)
+            return f'<<SOURCE {key}>>\nReference page\n<<END {key}>>'
         def generate(segments, max_tokens, cancelled, on_text, on_event=None, deadline=None):
-            on_text('An unfinished answer')
-            on_event({'phase': 'error', 'request_id': 7, 'code': 'output_limit', 'reason': 'length'})
-            raise llm_local.GenerationError('This answer is incomplete. Open the source pages below.', 'output_limit', 7)
+            on_text('An unfinished answer [S1]')
+            on_event({'phase': 'incomplete', 'request_id': 7, 'code': 'output_limit', 'reason': 'length'})
+            return {'ev': 'done', 'reason': 'length'}
         local.generate.side_effect = generate
-        with mock.patch.object(assistant, 'LOCAL', local), mock.patch.object(assistant, 'context_for', side_effect=context):
+        with mock.patch.object(assistant, 'LOCAL', local), mock.patch.object(assistant, 'context_for', side_effect=context), \
+                mock.patch.object(assistant, 'source_known', return_value=True):
             assistant.chat([{'role': 'user', 'content': 'question'}], 'doc:guide:1', events.append, lambda: False)
-        self.assertEqual(events[-1]['type'], 'error')
-        self.assertEqual(events[-1]['error'], 'output_limit')
-        self.assertIn('incomplete', events[-1]['text'])
-        self.assertEqual(events[-1]['sources'][0]['doc_id'], 'guide')
-        self.assertNotIn('done', [event['type'] for event in events])
+        self.assertEqual(events[-1]['type'], 'done')
+        self.assertEqual(events[-1]['incomplete'], 'length')
+        self.assertEqual([s['doc_id'] for s in events[-1]['sources']], ['guide'])
 
     def test_local_round_preserves_native_cancellation_reason(self):
         fake_local = mock.Mock()
@@ -405,15 +404,15 @@ class HTTPStreamFinalization(unittest.TestCase):
                 self.assertEqual(events[-1]['type'], 'done')
                 self.assertEqual(events[-1]['answer'], 'Complete answer')
 
-    def test_http_output_limit_does_not_publish_partial_answer_as_done(self):
+    def test_http_output_limit_marks_done_incomplete(self):
         events = self.chat_with_stream({'delta': {'content': 'Partial answer'}}, {'finish_reason': 'length'}, '[DONE]')
-        self.assertEqual(events[-1]['error'], 'output_limit')
-        self.assertNotIn('done', [event['type'] for event in events])
+        self.assertEqual(events[-1]['type'], 'done')
+        self.assertEqual(events[-1]['incomplete'], 'length')
 
     def test_http_eof_without_terminal_marker_is_incomplete(self):
         events = self.chat_with_stream({'delta': {'content': 'Partial answer'}})
-        self.assertEqual(events[-1]['error'], 'incomplete_stream')
-        self.assertNotIn('done', [event['type'] for event in events])
+        self.assertEqual(events[-1]['type'], 'done')
+        self.assertEqual(events[-1]['incomplete'], 'interrupted')
 
     def test_chosen_model_server_keeps_text_only_and_wire_note_rewriting(self):
         body = 'data: ' + json.dumps({'choices': [{'delta': {'content': 'Complete answer'}, 'finish_reason': 'stop'}]}) + '\n\ndata: [DONE]\n\n'

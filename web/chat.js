@@ -18,6 +18,13 @@ const Chat = (() => {
   const ABOUT_STARTERS = { doc: ['Explain this page in simple words', 'What are the warnings on this page?', 'Is there a video that shows this?'],
     video: ['Summarise what this video shows', 'What safety points does this video make?', 'Find a manual page that covers the same thing'],
     topic: ['What should I do first?', 'What are the most important warnings?', 'Which video should I watch first?'] };
+  // Said with an answer that did not finish, on screen and in what is copied or saved: its warnings may be what is missing.
+  const CUT = {
+    length: 'It reached the length limit before it finished.',
+    disconnected: 'The connection was lost before the answer finished.',
+    interrupted: 'It stopped before it finished.',
+  };
+  const cutText = m => `This answer is incomplete. ${CUT[m.incomplete] || CUT.interrupted} Steps or warnings may be missing.`;
   const STATES = { starting: 'Starting the local AI…', thinking: 'Thinking…', searching: 'Searching the library…', reading: 'Reading the pages it found…', writing: 'Writing the answer…', queued: 'Waiting for the local AI…', prompt: 'Preparing the question…', generation: 'Writing the answer…' };
   // Where an answer is: search, then read, then write (none yet while the local AI starts). A later round can search again, so a step can light up a second time.
   const STAGES = ['Search', 'Read', 'Write'], STAGE_AT = { starting: -1, thinking: 0, searching: 0, reading: 1, writing: 2, queued: -1, prompt: 1, generation: 2 };
@@ -119,10 +126,10 @@ const Chat = (() => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#composer').requestSubmit() }
       if (e.key === 'Escape') stop();
     });
-    $('#composer').addEventListener('submit', e => { e.preventDefault(); if (busy()) return stop(); send(ta.value) });
+    $('#composer').addEventListener('submit', e => { e.preventDefault(); if (busy()) { if (e.submitter) stop(); return } send(ta.value) });   // Enter while an answer is written leaves it be: only the Stop button stops it
     $('#exportChat').onclick = () => { if (cur) exportChat(cur) };
-    $('#openSide').onclick = () => $('#chatSide').classList.add('open');
-    $('#closeSide').onclick = () => $('#chatSide').classList.remove('open');
+    $('#openSide').onclick = () => side(true);
+    $('#closeSide').onclick = () => side(false);
     $('#keepChats').onchange = e => {
       try { localStorage.setItem('sg.chatKeep', e.target.checked ? 'yes' : 'no') } catch { e.target.checked = keep(); storageError = 'The chat history setting could not be saved.'; storageNotice(); return }
       if (!e.target.checked) { try { localStorage.removeItem('sg.chats'); storageError = ''; storageNotice(); toast('Chats will be forgotten when you close this page') } catch { storageError = 'Saved chats could not be removed. This browser is blocking local storage.'; storageNotice() } } else if (persist()) toast('Chats will be kept on this device')
@@ -137,7 +144,13 @@ const Chat = (() => {
     const y = scrolls[here()];
     if (y != null) requestAnimationFrame(() => scrollTo(0, y)); else if (cur && cur.messages.length) scrollEnd(true); else scrollTo(0, 0);   // a new chat opens at its top
   }
-  const escStop = e => { if (e.key === 'Escape' && busy()) stop() };
+  const escStop = e => { if (e.key !== 'Escape') return; if ($('#chatSide.open')) side(false); else if (busy()) stop() };
+  // The chats list over the whole window (narrow windows): the chat behind it is out of reach until it closes.
+  function side(open) {
+    $('#chatSide').classList.toggle('open', open);
+    $('.chat-main').inert = open;
+    $(open ? '#closeSide' : '#openSide').focus();
+  }
   function autosize() { const ta = $('#chatIn'); if (!ta) return; ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 180) + 'px' }
   const busy = () => cur && live[cur.id] && live[cur.id].running;
   // The optional local AI (desktop app): [ready?, the line to show]. The server version has no s.local.
@@ -392,9 +405,9 @@ const Chat = (() => {
     region(el, 'div', 'prefound', found.length ? sourceGroup(found.slice(0, 6), 'Pages found so far', i, 'found', true) : '', n => el.append(n));
   }
   // sources-finish:start (app/tests/test_chat_steps.py)
-  // After a normal `done` event, `cited` is the final list. If the user stops mid-stream,
+  // After a normal `done` event, `cited` is the final list. If the user stops or an answer breaks off mid-stream,
   // `cited` is empty, so keep the sources already received.
-  const sourcesForFinish = m => m.cited || (m.stopped ? (m.sources || []) : []) || [];
+  const sourcesForFinish = m => m.cited || (m.stopped || m.incomplete ? (m.sources || []) : []) || [];
   // sources-finish:end
   function botHtml(m, i) {
     const l = live[cur.id], running = l && l.running && i === cur.messages.length - 1;
@@ -405,10 +418,14 @@ const Chat = (() => {
     if (running) h += `<div class="working"><b>${esc(STATES[m.state] || 'Working…')}${m.state === 'starting' && m.pct != null ? ` ${m.pct}%` : ''}</b><button type="button" class="btn plain" data-act="stop">Stop</button>${progress(m)}${steps ? `<details class="also work-details" data-progress-group="${esc(pKey)}"${progressOpen.get(pKey) ? ' open' : ''}><summary>Search progress (${m.steps.length})</summary><ul class="steps">${steps}</ul></details>` : ''}</div>`;
     if (m.stopped && !m.error) h += '<p class="notice small">Answer stopped. Any text below may be incomplete.</p>';
     if (m.error) h += `<div class="ans-error">${ico('warn')}<div><b>${esc(m.error)}</b>${m.offline ? '<p>You can keep browsing and searching. Here are the pages that best match your question:</p>' : ''}</div></div>`;
+    // A message still marked running that nothing is writing any more was cut off, by a reload for instance.
+    const cut = !running && m.content && !m.stopped && (m.incomplete || (m.running ? 'interrupted' : null));
+    if (cut) { m.incomplete = cut; h += `<div class="ans-error">${ico('warn')}<div><b>${esc(cutText(m))}</b><p>${sourcesForFinish(m).length ? 'Check the linked pages' : 'Check a guide or the library'}, or ask again${cut === 'length' ? ' about it one step at a time' : ''}.</p></div></div>` }
     if (m.content) {
       const [notice, body] = answerParts(m), linked = sourcesForFinish(m);
       h += `<div class="answer">${notice ? `<div class="verified-notice">${md(notice, { cited: linked, running: m.running })}</div><hr>` : ''}<div class="answer-body">${md(body, { cited: m.running ? undefined : bodySources(m), sources: m.running ? m.sources : undefined, running: m.running })}</div></div>`;
     }
+    if (cut) h += `<p class="notice small">The answer breaks off here. It is incomplete.</p>`;
     if (running && found.length) h += `<div class="prefound">${sourceGroup(found.slice(0, 6), 'Pages found so far', i, 'found', true)}</div>`;
     if (m.fallback?.length) h += sourceGroup(m.fallback, 'Matching library pages', i, 'fallback', true, true, m.srcType);
     if (!running && m.content) {
@@ -623,8 +640,9 @@ const Chat = (() => {
       const keys = new Set(sources.map(s => s.key));
       return text.replace(/\[([SM]\d+)\]/g, (marker, k) => keys.has(k) ? `[${k.replace(/^S/, '')}]` : marker);
     };
-    const [notice, body] = answerParts(m), warning = draftWarning(m);
+    const [notice, body] = answerParts(m), warning = unavailableKeys(m).length ? citationWarning(m) : (m.incomplete ? '' : draftWarning(m));
     let t = (warning ? `[${warning}]\n\n` : '') + (notice ? links(notice, m.cited || []) + '\n\n---\n\n' : '') + links(body, bodySources(m));
+    if (m.incomplete) t = `${cutText(m)}\n\n${t}\n\n(The answer breaks off here.)`;
     if ((m.cited || []).length) t += '\n\nSources:\n' + m.cited.map(s => `[${s.key.replace(/^S/, '')}] ${s.title} — ${s.publisher || ''}${s.year ? ', ' + s.year : ''}${s.page ? ', page ' + s.page : ''}${s.t != null ? ', at ' + clock(s.t) : ''}  ${s.kind === 'place' ? '(offline map reference)' : srcHref(s).replace(/&?from=[^&]*/, '')}`).join('\n');
     return t;
   }
@@ -654,7 +672,7 @@ const Chat = (() => {
       if (!m.content) return false;
       if (m.role === 'user') return true;
       const done = m.complete === true || (m.complete == null && Array.isArray(m.cited) && Array.isArray(m.consulted));
-      return done && !m.stopped && !m.error && !m.running && !unavailableKeys(m).length;
+      return done && !m.stopped && !m.incomplete && !m.error && !m.running && !unavailableKeys(m).length;
     }).map(m => {
       if (m.role !== 'assistant') return { role: m.role, content: m.content };
       const map = Object.fromEntries((m.cited || []).map(s => [s.key, s]));
@@ -681,6 +699,7 @@ const Chat = (() => {
     live[c.id] = { running: true, abort: () => ctl.abort() };
     renderSide(); renderCtx(); renderLog(); setBusy(true); scrollEnd(true);
     const redraw = throttle(() => { if (cur === c) { updateBot(idx); scrollEnd() } }, 80);
+    let ended = false;      // the server said how the answer ended: `done`, `error` or `stopped`
     try {
       const st = await getStatus(ctl.signal);
       if (ctl.signal.aborted) throw new DOMException('Stopped', 'AbortError');
@@ -699,18 +718,27 @@ const Chat = (() => {
           if (!chunk.startsWith('data:')) continue;
           let ev; try { ev = JSON.parse(chunk.slice(5)) } catch { continue }
           onEvent(m, ev);
+          if (ev.type === 'done' || ev.type === 'error' || ev.type === 'stopped') ended = true;
           redraw();
         }
       }
-      if (!m.complete && !m.stopped && !m.error) m.error = 'The answer was interrupted. Any text shown may be incomplete. You can ask again.';
+      if (!ended && !m.content && !m.error) m.error = 'The answer stopped unexpectedly.';
       if (m.offline && !m.fallback) await fallback(m, text, ctl.signal);   // the model went away: wait for matching pages before saving and drawing
     } catch (e) {
       if (e.name === 'AbortError') { m.stopped = true; if (!m.content) m.error = 'Stopped.' }
       else if (e.offline || /model_unavailable/.test(e.message)) { m.offline = true; m.error = e.why || 'The local assistant model isn’t running right now.'; await fallback(m, text, ctl.signal) }
-      else m.error = e instanceof TypeError ? 'The connection was lost before the answer finished.' : e.message || 'Something went wrong.';
+      else if (e instanceof TypeError) { m.disconnected = true; m.error = 'The connection was lost before the answer finished.' }
+      else m.error = e.message || 'Something went wrong.';
     }
+    // Text with no `done` behind it (`done` sets `cited`) is only part of an answer, unless the person stopped it.
+    if (m.content && !m.stopped && m.cited == null) {
+      m.incomplete = m.disconnected ? 'disconnected' : 'interrupted';
+      if (!ended) delete m.error;      // a broken connection's own words ("network error") say less than the notice
+    }
+    delete m.disconnected;
+    if (m.stopped && m.content && !m.content.endsWith('(Stopped.)')) m.content += '\n\n(Stopped.)';
     // Stopped or cut off by an error (except invalid_citations, which sets m.cited explicitly),
-    // the `done` event never arrives: keep already-received sources so citations stay linked.
+    // the `done` event never arrives: keep already-received sources so verified citations stay linked.
     if (!m.complete && m.content && m.cited == null && (m.sources || []).length) m.cited = m.sources;
     if (!m.complete && !m.consulted && !m.fallback?.length && !m.cited?.length) m.consulted = m.sources;
     m.running = false; delete m.state;
@@ -727,11 +755,13 @@ const Chat = (() => {
     else if (ev.type === 'delta') m.content += ev.text;
     else if (ev.type === 'reset') m.content = '';
     else if (ev.type === 'done') {
+      if (ev.incomplete) m.incomplete = ev.incomplete;
       m.content = ev.answer; m.cited = ev.sources; m.consulted = ev.consulted; m.invalid = ev.invalid; m.latency = ev.latency;
-      m.complete = !unavailableKeys(m).length;
-      if (!m.complete) m.error = citationWarning(m);
+      m.complete = !ev.incomplete && !unavailableKeys(m).length;
+      if (!m.complete && unavailableKeys(m).length) m.error = citationWarning(m);
     }
     else if (ev.type === 'error') {
+      if (ev.incomplete) m.incomplete = ev.incomplete;
       if (ev.error === 'invalid_citations') {
         m.complete = false; m.content = ev.answer ?? m.content; m.cited = ev.verified_sources || [];
         m.consulted = ev.consulted || []; m.invalid = ev.invalid; m.verifiedNotice = ev.verified_notice;
@@ -745,7 +775,7 @@ const Chat = (() => {
   async function fallback(m, q, signal) {
     // the server reads the first 200 characters only, and a very long question would exceed the URL limit
     try { if (signal?.aborted) return; const d = await api('/api/retrieve?q=' + encodeURIComponent([...q].slice(0, 200).join('')) + '&k=8', { signal }); m.fallback = d.results.map((r, i) => ({ ...r, key: '' })); if (!m.fallback.length) m.error += ' The library search also found nothing for this question.' }
-    catch (e) { if (e.name === 'AbortError') { m.stopped = true; return } m.fallback = []; m.searchError = true; m.error += ' Library search could not finish. You can try again or browse the library.' }
+    catch (e) { if (e.name === 'AbortError') { m.stopped = true; return } m.fallback = []; m.searchError = true; m.error += ' The library search did not work either.' }
   }
   function stop() { if (cur && live[cur.id]) live[cur.id].abort() }
   function setBusy(on) {
