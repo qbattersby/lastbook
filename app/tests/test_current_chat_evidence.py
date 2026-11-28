@@ -276,5 +276,45 @@ class CurrentEvidence(unittest.TestCase):
         self.assertEqual(turn2['type'], 'done')
         self.assertEqual([(s['key'], s['doc_id'], s['page']) for s in turn2['sources']], [('S1', 'b', 5)])
 
+    def test_incomplete_and_failure_paths_validate_partial_citations_against_fitted_evidence(self):
+        page_a = ('Large evidence A with conditions. ' * 210).strip()
+        page_b = 'Complete evidence B with its limiting condition.'
+
+        def run_local(partial_text, mode):
+            seen = []
+
+            def generate(segs, max_tokens, cancelled, write, **kwargs):
+                seen.append(''.join(text for text, _ in segs))
+                if len(seen) == 1:
+                    llm_local.CTX = 12000
+                    write('<|tool_call>call:read_pages{doc_id:<|"|>b<|"|>,pages:[1]}<tool_call|>')
+                    return {'reason': 'eog'}
+                write(partial_text)
+                if mode == 'length':
+                    return {'reason': 'length'}
+                raise llm_local.GenerationError('Reached time limit.', 'deadline', 11)
+
+            local = mock.Mock(available=lambda: True, ensure_running=lambda *a, **kw: None)
+            local.generate.side_effect = generate
+            with (mock.patch.object(assistant, 'LOCAL', local), mock.patch.object(llm_local, 'CTX', 24000),
+                  mock.patch.object(llm_local, 'size_of', side_effect=lambda segs: sum(len(t) for t, _ in segs)),
+                  mock.patch.object(assistant, '_page_body', side_effect=lambda r, p: page_a if r['id'] == 'a' else page_b)):
+                return seen, self.chat(about='doc:a:1')[-1]
+
+        seen, length_bad = run_local('Step 1 [S1] and [S2].', 'length')
+        self.assertIn('Evidence omitted', seen[1])
+        self.assertEqual((length_bad['error'], length_bad['incomplete'], length_bad['invalid']), ('invalid_citations', 'length', ['S1']))
+        self.assertEqual([s['key'] for s in length_bad['verified_sources']], ['S2'])
+
+        _, stall_bad = run_local('Step 1 [S1] and [S2].', 'deadline')
+        self.assertEqual((stall_bad['error'], stall_bad['reason'], stall_bad['incomplete'], stall_bad['invalid']),
+                         ('invalid_citations', 'deadline', 'interrupted', ['S1']))
+        self.assertEqual([s['key'] for s in stall_bad['verified_sources']], ['S2'])
+
+        _, stall_ok = run_local('Step 1 [S2].', 'deadline')
+        self.assertEqual((stall_ok['error'], stall_ok['incomplete'], stall_ok['invalid']), ('deadline', 'interrupted', []))
+        self.assertEqual([s['key'] for s in stall_ok['verified_sources']], ['S2'])
+        self.assertEqual([s['key'] for s in stall_ok['consulted']], ['S1'])
+
 if __name__ == '__main__':
     unittest.main()

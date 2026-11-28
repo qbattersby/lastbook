@@ -700,6 +700,8 @@ except (TypeError, ValueError):
 class _RoundFailure(NamedTuple):
     code: str
     text: str
+    content: str = ''
+    evidence: object = None
 
 
 def _message_evidence(messages):
@@ -799,7 +801,8 @@ def _local_round(msgs, tools, cancelled, wrote, set_state, on_runtime=None, dead
     try:
         done = LOCAL.generate(segs, ROUND_TOKENS, cancelled, piece, on_event=on_runtime, deadline=deadline)
     except llm_local.GenerationError as e:
-        return _RoundFailure(e.code, str(e))
+        content, _ = llm_local.parse_calls(text[0])
+        return _RoundFailure(e.code, str(e), content=content.strip(), evidence=evidence)
     except RuntimeError as e:
         return str(e)
     if done.get('reason') == 'cancel':
@@ -999,14 +1002,42 @@ def chat(messages, about, emit, cancelled):
             got = _local_round(round_messages, round_tools, cancelled, wrote, set_state, runtime, deadline)
         else:
             got = _http_round(round_messages, round_tools, cancelled, wrote, set_state)
-        if stop_if_needed():
+        if cancelled():
+            stop_if_needed()
             return
         if got in ('stopped', None):
             emit({'type': 'stopped'} if got else {'type': 'error', 'error': 'model_unavailable', 'text': 'The local model stopped responding.'})
             return
         if isinstance(got, _RoundFailure):
+            partial = got.content.strip()
+            if partial:
+                source_notice = _verified_source_context(sess, public=True)
+                exposed_partial = got.evidence if got.evidence is not None else _message_evidence(msgs)
+                partial, valid, invalid = validate_citations(partial, sess, exposed=exposed_partial)
+                notice_keys = [k for k in dict.fromkeys(CITE.findall(source_notice)) if k in sess.sources and source_known(sess.sources[k])]
+                if source_notice:
+                    partial = source_notice + '\n\n---\n\n' + partial
+                linked = [sess.sources[key] for key in dict.fromkeys(notice_keys + valid)]
+                consulted = [source for key, source in sess.sources.items() if key not in notice_keys and key not in valid]
+                partial_cut = 'length' if got.code == 'output_limit' else 'interrupted'
+                emit({'type': 'reset'})
+                emit({'type': 'delta', 'text': partial})
+                if invalid:
+                    emit({'type': 'error', 'error': 'invalid_citations', 'reason': got.code, 'incomplete': partial_cut,
+                          'request_id': last_runtime.get('request_id'),
+                          'text': 'This answer is unverified. Evidence for these citation keys was unavailable: ' + ', '.join(invalid) + '.',
+                          'answer': partial, 'sources': list(sess.sources.values()), 'verified_sources': linked,
+                          'verified_notice': source_notice, 'consulted': consulted, 'invalid': invalid})
+                    return
+                emit({'type': 'error', 'error': got.code, 'reason': got.code, 'incomplete': partial_cut,
+                      'request_id': last_runtime.get('request_id'),
+                      'text': got.text, 'answer': partial, 'sources': list(sess.sources.values()),
+                      'verified_sources': linked, 'verified_notice': source_notice, 'consulted': consulted, 'invalid': []})
+                return
             emit({'type': 'error', 'error': got.code, 'reason': got.code, 'request_id': last_runtime.get('request_id'),
                   'text': got.text, 'sources': list(sess.sources.values())})
+            return
+        if stop_if_needed():
             return
         if isinstance(got, str):
             emit({'type': 'error', 'error': 'model_unavailable', 'text': got})
