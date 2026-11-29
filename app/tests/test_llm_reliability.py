@@ -200,6 +200,32 @@ class GenerationLifecycle(unittest.TestCase):
         self.assertEqual(done['id'], 2)
         self.assertEqual(text, ['fresh'])
 
+    def test_stalled_runner_acknowledging_cancel_stays_attached_with_accurate_notice(self):
+        def respond(req, events):
+            if req['op'] == 'cancel':
+                events.put({'ev': 'done', 'id': req['id'], 'reason': 'cancel'})
+            elif req['op'] == 'gen' and req['id'] == 2:
+                events.put({'ev': 'tok', 'id': req['id'], 't': 'reused'})
+                events.put({'ev': 'done', 'id': req['id'], 'reason': 'eog', 'prompt_ms': 8, 'gen_ms': 2})
+        self.proc.respond = respond
+        with mock.patch.object(llm_local, 'PROMPT_STALL', .2), mock.patch.object(llm_local, 'CANCEL_GRACE', .5):
+            with self.assertRaises(llm_local.GenerationError) as error:
+                self.generate()
+        self.assertEqual(error.exception.code, 'stall')
+        self.assertIn('stopped responding', str(error.exception))
+        self.assertIn('cancelled', str(error.exception))
+        self.assertNotIn('shut it down', str(error.exception))
+        self.assertNotIn('restart', str(error.exception))
+        self.assertFalse(self.proc.killed)
+        self.assertIs(self.local.proc, self.proc)
+        self.assertEqual(self.local.state, 'ready')
+        self.assertFalse(self.local.gen_lock.locked())
+        self.assertEqual(self.proc.requests[-1], {'op': 'cancel', 'id': 1})
+        text = []
+        done = self.generate(on_text=text.append)
+        self.assertEqual(done['id'], 2)
+        self.assertEqual(text, ['reused'])
+
     def test_active_cancel_is_correlated_and_acknowledgement_preserves_runner(self):
         def respond(req, events):
             if req['op'] == 'cancel':

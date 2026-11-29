@@ -253,6 +253,7 @@ const c = { id: 'test', title: 'Question', messages: [{ role: 'user', content: '
       after(n) { if (n.parent) n.parent.removeChild(n); const s = this.parent.childNodes; n.parent = this.parent; s.splice(s.indexOf(this) + 1, 0, n) }
       remove() { this.parent.removeChild(this) }
       focus() { doc.activeElement = this }
+      contains(target) { return contains(this, target) }
       matches(sel) { return matchOne(this, sel) }
       closest(sel) { for (let n = this; n && n.nodeType === 1; n = n.parent) if (matchOne(n, sel)) return n; return null }
       querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
@@ -351,5 +352,47 @@ const c = { id: 'test', title: 'Question', messages: [{ role: 'user', content: '
   const rawChatJs = fs.readFileSync(new URL('../../web/chat.js', import.meta.url), 'utf8');
   assert.match(rawChatJs, /id="chatStorage" role="status"><\/p>/);
   assert.doesNotMatch(rawChatJs, /appearanceControls|data-appearance/);
+
+  // Widening past 1000 px while the narrow Chats drawer is open closes the overlay and clears .chat-main.inert.
+  let isWide = false;
+  const listeners = new Map(), mqlListeners = [];
+  const win = {
+    addEventListener(type, fn) { (listeners.get(type) || listeners.set(type, []).get(type)).push(fn) },
+    removeEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).filter(f => f !== fn)) },
+  };
+  const { chat: rChat, context: rCtx } = harness();
+  const { doc: rDoc, El: REl } = makeDoc();
+  const mainEl = new REl('main'), tbTitle = new REl('b');
+  rDoc.addEventListener = () => {}; rDoc.removeEventListener = () => {};
+  rCtx.document = rDoc;
+  rCtx.addEventListener = win.addEventListener;
+  rCtx.removeEventListener = win.removeEventListener;
+  rCtx.matchMedia = q => ({
+    matches: q.includes('min-width: 1000px') ? isWide : false,
+    addEventListener: (_, fn) => mqlListeners.push(fn),
+    removeEventListener: (_, fn) => { const i = mqlListeners.indexOf(fn); if (i >= 0) mqlListeners.splice(i, 1) },
+  });
+  rCtx.routeSeq = 1; rCtx.stale = () => false; rCtx.scrolls = {}; rCtx.scrollTo = () => {};
+  rCtx.leaving = () => {}; rCtx.SHORT = {}; rCtx.tcStyle = () => '';
+  rCtx.ResizeObserver = class { observe() {} };
+  rCtx.$ = (s, root) => s === '#tbTitle' ? tbTitle : (s === '#chatSide.open' ? (mainEl.querySelector('#chatSide')?.classList.contains('open') ? mainEl.querySelector('#chatSide') : null) : (root || mainEl).querySelector(s));
+  rCtx.$$ = (s, root) => (root || mainEl).querySelectorAll(s);
+  const noopEventTarget = el => { if (el && !el.addEventListener) el.addEventListener = () => {}; return el };
+  const origQuery = REl.prototype.querySelector;
+  REl.prototype.querySelector = function(s) { return noopEventTarget(origQuery.call(this, s)) };
+  await rChat.page(mainEl, [], new URLSearchParams());
+  const sideEl = mainEl.querySelector('#chatSide'), chatMain = mainEl.querySelector('.chat-main');
+  const openBtn = mainEl.querySelector('#openSide'), closeBtn = mainEl.querySelector('#closeSide'), chatIn = mainEl.querySelector('#chatIn');
+  openBtn.onclick();
+  assert.equal(sideEl.classList.contains('open'), true);
+  assert.equal(chatMain.inert, true);
+  assert.equal(rDoc.activeElement, closeBtn);
+  isWide = true;
+  for (const fn of [...(listeners.get('resize') || [])]) fn();
+  assert.equal(sideEl.classList.contains('open'), false, 'widening past 1000px removes .open');
+  assert.equal(chatMain.inert, false, 'widening past 1000px clears .chat-main.inert');
+  assert.equal(rDoc.activeElement, chatIn, 'focus moves off hidden close button to composer');
+  rCtx.leaving();
+  assert.equal(mqlListeners.length, 0, 'matchMedia listener cleaned up on leave');
 }
-console.log('Chat UI behavior passed (sources, filters, stable Stop/focus, progress disclosure, export redaction, storage failures, streams).');
+console.log('Chat UI behavior passed (sources, filters, stable Stop/focus, progress disclosure, export redaction, storage failures, streams, drawer resize).');

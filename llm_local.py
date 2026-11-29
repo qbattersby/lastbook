@@ -634,7 +634,7 @@ class Local:
                     self.last_used = time.time()
                     if cancel_reason and cancel_reason != 'cancel':
                         if cancel_reason == 'stall':
-                            failure('stall', 'The local AI stopped responding, so Lastbook shut it down. Open the source pages below, or ask again to restart it.')
+                            failure('stall', 'The local AI stopped responding, so this answer was cancelled. Open the source pages below, or ask again.')
                         failure(cancel_reason, 'The local AI reached the time limit. Open the source pages below, or try a shorter question.')
                     if kind == 'error' and cancel_reason != 'cancel':
                         failure(ev.get('code') or 'native_error', _plain_error(ev))

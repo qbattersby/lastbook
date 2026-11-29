@@ -135,8 +135,17 @@ const Chat = (() => {
       if (!e.target.checked) { try { localStorage.removeItem('sg.chats'); storageError = ''; storageNotice(); toast('Chats will be forgotten when you close this page') } catch { storageError = 'Saved chats could not be removed. This browser is blocking local storage.'; storageNotice() } } else if (persist()) toast('Chats will be kept on this device')
     };
     $('#clearChats').onclick = () => { if (!confirm('Delete all chats on this device?')) return; Object.values(live).forEach(l => l.abort && l.abort()); chats = []; try { localStorage.removeItem('sg.chats'); storageError = '' } catch { storageError = 'Saved chats could not be deleted. This browser is blocking local storage.' } location.hash = '#/ask'; cur = null; renderSide(); renderLog(); storageNotice() };
-    leaving = () => { document.removeEventListener('keydown', escStop); clearTimeout(polling) };
+    const sideQuery = typeof matchMedia === 'function' ? matchMedia('(min-width: 1000px)') : null;
+    const closeSideIfWide = () => { if (wideSide() && $('#chatSide.open')) side(false, false) };
+    leaving = () => {
+      document.removeEventListener('keydown', escStop);
+      removeEventListener('resize', closeSideIfWide);
+      sideQuery?.removeEventListener?.('change', closeSideIfWide);
+      clearTimeout(polling);
+    };
     document.addEventListener('keydown', escStop);
+    addEventListener('resize', closeSideIfWide);
+    sideQuery?.addEventListener?.('change', closeSideIfWide);
     statusLine();
     const initial = q.get('q');
     if (initial && !cur) { history.replaceState(null, '', '#/ask'); send(initial) }
@@ -144,12 +153,23 @@ const Chat = (() => {
     const y = scrolls[here()];
     if (y != null) requestAnimationFrame(() => scrollTo(0, y)); else if (cur && cur.messages.length) scrollEnd(true); else scrollTo(0, 0);   // a new chat opens at its top
   }
+  const wideSide = () => typeof matchMedia === 'function' && matchMedia('(min-width: 1000px)').matches;
   const escStop = e => { if (e.key !== 'Escape') return; if ($('#chatSide.open')) side(false); else if (busy()) stop() };
   // The chats list over the whole window (narrow windows): the chat behind it is out of reach until it closes.
-  function side(open) {
-    $('#chatSide').classList.toggle('open', open);
-    $('.chat-main').inert = open;
-    $(open ? '#closeSide' : '#openSide').focus();
+  function side(open, moveFocus = true) {
+    const panel = $('#chatSide'), main = $('.chat-main');
+    if (!panel || !main) return;
+    if (open && wideSide()) open = false;
+    const wasOpen = panel.classList.contains('open');
+    panel.classList.toggle('open', open);
+    main.inert = open;
+    if (!moveFocus) {
+      if (wasOpen && !open && (!document.activeElement || document.activeElement === document.body || panel.contains?.(document.activeElement))) {
+        $('#chatIn')?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    $(open ? '#closeSide' : '#openSide')?.focus();
   }
   function autosize() { const ta = $('#chatIn'); if (!ta) return; ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 180) + 'px' }
   const busy = () => cur && live[cur.id] && live[cur.id].running;
@@ -284,7 +304,7 @@ const Chat = (() => {
     for (let k = shown.length; k > 2 && over(); k -= 2) shown.slice(k - 2, k).forEach(x => x.style.display = 'none');
     for (const x of extra) if (over()) x.style.display = 'none';
   }
-  addEventListener('resize', () => { if ($('.chat-empty')) fitEmpty() });
+  addEventListener('resize', () => { if (typeof $ === 'function' && $('.chat-empty')) fitEmpty() });
   function updateBot(i) {
     const el = $('#m' + i); if (!el || !cur) return renderLog();
     const m = cur.messages[i], l = live[cur.id], running = l && l.running && i === cur.messages.length - 1;

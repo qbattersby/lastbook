@@ -190,6 +190,18 @@ class Chat(ux_harness.LibraryTest):
         page.click('#closeSide')
         expect(page.locator('#openSide')).to_be_focused()
 
+    def test_widening_open_chats_drawer_restores_composer(self):
+        page = self.open('#/ask', width=390, height=844, wait='#chatIn')
+        page.click('#openSide')
+        expect(page.locator('#chatSide')).to_have_class('chat-side open')
+        self.assertTrue(page.evaluate("document.querySelector('.chat-main').inert"))
+        page.set_viewport_size({'width': 1100, 'height': 844})
+        expect(page.locator('#chatSide')).to_have_class('chat-side')
+        self.assertFalse(page.evaluate("document.querySelector('.chat-main').inert"))
+        self.assertNotEqual(page.evaluate("getComputedStyle(document.querySelector('#chatSide')).position"), 'fixed')
+        page.fill('#chatIn', 'Still interactive after widening')
+        expect(page.locator('#chatIn')).to_have_value('Still interactive after widening')
+
 
 if __name__ == '__main__':
     ux_harness.main()
